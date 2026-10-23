@@ -1,0 +1,16 @@
+scripts/cluster.sh start
+scripts/cluster.sh status
+./cli/build/install/cli/bin/cli
+where user:1
+where user:2
+where user:3
+fill 200 demo
+check 300 demo
+setex session:1 10 temporary
+get session:1
+ttl session:1
+scripts/cluster.sh stop 1
+scripts/cluster.sh start 1
+scripts/cluster.sh kill 2
+check 300 demo
+scripts/cluster.sh start 2
