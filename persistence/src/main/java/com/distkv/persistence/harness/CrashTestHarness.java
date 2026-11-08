@@ -1,7 +1,11 @@
-package com.distkv.persistence;
+package com.distkv.persistence.harness;
 
 import com.distkv.core.InMemoryKeyValueStore;
 import com.distkv.core.KeyValueStore;
+import com.distkv.persistence.FileAofLog;
+import com.distkv.persistence.PersistentKeyValueStore;
+import com.distkv.persistence.SnapshotStore;
+
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
