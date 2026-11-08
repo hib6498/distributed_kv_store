@@ -152,4 +152,9 @@ public class FileAofLog implements PersistenceLog {
       }
     }
   }
+
+  @Override
+  public void ensureSeqAtLeast(long minSeq) {
+    seqCounter.accumulateAndGet(minSeq, Math::max);
+  }
 }

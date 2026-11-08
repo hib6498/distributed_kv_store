@@ -28,5 +28,8 @@ public interface PersistenceLog {
   /** Highest sequence number assigned so far (0 if the log is empty). */
   long currentSeq();
 
+  /** Ensures the next assigned sequence number is greater than minSeq. */
+  void ensureSeqAtLeast(long minSeq);
+
   void close();
 }

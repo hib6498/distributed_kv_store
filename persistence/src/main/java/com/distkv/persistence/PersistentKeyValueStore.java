@@ -83,6 +83,7 @@ public class PersistentKeyValueStore {
         .forEach(
             (key, entry) ->
                 store.applyOp(new Op.Set(key, entry.value(), entry.expiresAtEpochMs())));
+    aof.ensureSeqAtLeast(snap.watermarkSeq());
     aof.replay(
         (seq, op) -> {
           if (seq > snap.watermarkSeq()) {
