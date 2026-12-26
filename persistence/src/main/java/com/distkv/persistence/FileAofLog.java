@@ -30,6 +30,8 @@ import java.util.function.BiConsumer;
  * <p>Under {@link FsyncPolicy#ALWAYS} this is group commit: every commit that is waiting when a
  * flush starts is satisfied by that one flush, and writes arriving meanwhile form the next batch.
  * Under {@link FsyncPolicy#EVERYSEC} commits complete at once and the flusher runs on a timer.
+ * Under {@link FsyncPolicy#NO} commits complete at once and there is no background flushing; closing
+ * and compacting the log still fsync it.
  *
  * <p>Crash scenarios handled:
  *
@@ -41,8 +43,8 @@ import java.util.function.BiConsumer;
  * path and atomically renamed over the real AOF only after it's fully written and fsynced. If we
  * crash before the rename, the original AOF is untouched and still fully valid.
  *
- * <p>3. Crash after a commit completes: under ALWAYS the record is on disk; under EVERYSEC it is at
- * least with the operating system.
+ * <p>3. Crash after a commit completes: under ALWAYS the record is on disk; under the other policies
+ * it is at least with the operating system.
  *
  * <p>A failed write or fsync is permanent for this instance. After a failed fsync the operating
  * system may have dropped the unwritten data, so retrying could report success for data that was
@@ -117,10 +119,13 @@ public class FileAofLog implements PersistenceLog {
     DirectorySync.syncParentOf(path);
     this.writtenSeq = seqCounter.get();
     this.durableSeq = writtenSeq;
-    this.flusher =
-        new Thread(
-            policy == FsyncPolicy.ALWAYS ? this::groupCommitLoop : this::timedFlushLoop,
-            "aof-flusher");
+    Runnable flushing =
+        switch (policy) {
+          case ALWAYS -> this::groupCommitLoop;
+          case EVERYSEC -> this::timedFlushLoop;
+          case NO -> () -> {};
+        };
+    this.flusher = new Thread(flushing, "aof-flusher");
     this.flusher.setDaemon(true);
     this.flusher.start();
   }
@@ -192,7 +197,7 @@ public class FileAofLog implements PersistenceLog {
       if (failure != null || closed) {
         return CompletableFuture.failedFuture(unavailable());
       }
-      if (policy == FsyncPolicy.EVERYSEC) {
+      if (policy != FsyncPolicy.ALWAYS) {
         return CompletableFuture.completedFuture(null);
       }
       CompletableFuture<Void> future =

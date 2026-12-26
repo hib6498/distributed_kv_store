@@ -22,8 +22,8 @@ import java.nio.file.Path;
  * key-N" line printed before the kill, with no gaps — i.e. every key that was printed as WROTE
  * before the kill must be present after recovery.
  *
- * <p>The KV_APPENDFSYNC environment variable selects the flush policy (default: always). Both
- * policies must pass, since killing a process does not discard what the operating system holds.
+ * <p>The KV_APPENDFSYNC environment variable selects the flush policy (default: always). Every
+ * policy must pass, since killing a process does not discard what the operating system holds.
  */
 public class CrashTestHarness {
 

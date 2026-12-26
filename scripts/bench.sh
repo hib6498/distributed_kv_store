@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Benchmarks writes against one server. Every run gets a fresh server and an empty data directory,
-# with snapshots disabled so they do not stall writes mid-run.
+# Benchmarks writes against one server. Every run gets a fresh server and an empty data directory.
+# Snapshots are disabled by default so they do not stall writes mid-run.
 #
 # Build first:  ./gradlew :server:installDist :bench:installDist
 # Run:          bash scripts/bench.sh
 #
 # Settings (environment variables): CONNECTIONS, RUNS, WARMUP, DURATION, VALUE_SIZE, PORT,
-# METRICS (on|off), APPENDFSYNC (always|everysec), DATA_DIR. Keep DATA_DIR on a real disk: on a RAM-backed filesystem fsync costs
+# METRICS (on|off), APPENDFSYNC (always|everysec|no), DATA_DIR,
+# SNAPSHOT_MS (snapshot interval; 0, the default, disables snapshots). Keep DATA_DIR on a real disk: on a RAM-backed filesystem fsync costs
 # almost nothing and the results are meaningless.
 
 set -euo pipefail
@@ -22,6 +23,7 @@ VALUE_SIZE="${VALUE_SIZE:-100}"
 PORT="${PORT:-9100}"
 METRICS="${METRICS:-on}"
 APPENDFSYNC="${APPENDFSYNC:-always}"
+SNAPSHOT_MS="${SNAPSHOT_MS:-0}"
 DATA_DIR="${DATA_DIR:-$ROOT/bench-data}"
 OUT="$ROOT/bench-results/$(date +%Y%m%d-%H%M%S)-$APPENDFSYNC"
 
@@ -45,14 +47,14 @@ mkdir -p "$OUT" "$DATA_DIR"
     uname -a
     java -version 2>&1
     df -PT "$DATA_DIR" 2>/dev/null || df -P "$DATA_DIR"
-    echo "warmup=$WARMUP duration=$DURATION value_size=$VALUE_SIZE metrics=$METRICS appendfsync=$APPENDFSYNC"
+    echo "warmup=$WARMUP duration=$DURATION value_size=$VALUE_SIZE metrics=$METRICS appendfsync=$APPENDFSYNC snapshot_ms=$SNAPSHOT_MS"
 } > "$OUT/environment.txt"
 
 for connections in $CONNECTIONS; do
     for run in $(seq 1 "$RUNS"); do
         log="$OUT/server-c$connections-run$run.log"
         rm -rf "${DATA_DIR:?}/node"
-        "$SERVER" "$DATA_DIR/node" "$PORT" 0 --appendfsync "$APPENDFSYNC" \
+        "$SERVER" "$DATA_DIR/node" "$PORT" "$SNAPSHOT_MS" --appendfsync "$APPENDFSYNC" \
             --metrics "$METRICS" --metrics-warmup-seconds "$WARMUP" > "$log" 2>&1 &
         server_pid=$!
         for _ in $(seq 1 75); do

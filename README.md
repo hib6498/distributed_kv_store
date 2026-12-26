@@ -12,6 +12,7 @@ The repository includes a client library, an interactive command-line client, a 
 - **Persistence:** Appends mutations to an append-only file (AOF). The `--appendfsync` server option chooses when it is flushed to disk:
   - `always` (default): a write is acknowledged only after an fsync covers it. Concurrent writes share fsyncs.
   - `everysec`: a write is acknowledged once the operating system has it, and the log is fsynced every second. A power or OS failure can lose about the last second of writes, or more on a slow disk.
+  - `no`: a write is acknowledged once the operating system has it, and the operating system decides when to flush. A power or OS failure can lose everything not yet flushed, often around 30 seconds of writes on Linux defaults.
 - **Snapshots and recovery:** Periodically writes snapshots, truncates log entries covered by a snapshot, and restores state from a snapshot plus subsequent AOF records at startup.
 - **Crash recovery safeguards:** Handles incomplete trailing AOF records during replay.
 - **Concurrent request handling:** Executes request handlers on a separate Netty executor group so disk operations do not block Netty I/O event-loop threads.

@@ -13,7 +13,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-class EverysecTest {
+class UnsyncedPolicyTest {
 
   private static final Op OP = new Op.Del("k");
 
@@ -30,6 +30,25 @@ class EverysecTest {
     FileAofLog aof = log(Duration.ofHours(1), channel -> flushes.incrementAndGet());
 
     assertTrue(aof.commit(aof.append(OP)).isDone());
+    assertEquals(0, flushes.get());
+
+    aof.close();
+    assertEquals(1, flushes.get());
+  }
+
+  @Test
+  void underNoNothingIsFlushedUntilClose() throws Exception {
+    AtomicInteger flushes = new AtomicInteger();
+    FileAofLog aof =
+        new FileAofLog(
+            tmp.resolve("aof.log"),
+            FsyncPolicy.NO,
+            Duration.ofMillis(10),
+            Metrics.disabled(),
+            channel -> flushes.incrementAndGet());
+
+    assertTrue(aof.commit(aof.append(OP)).isDone());
+    Thread.sleep(100);
     assertEquals(0, flushes.get());
 
     aof.close();

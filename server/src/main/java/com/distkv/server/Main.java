@@ -18,7 +18,7 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * Usage: java -cp ... com.distkv.server.Main <dataDir> <port> [snapshotIntervalMs]
- * [--appendfsync always|everysec] [--metrics on|off] [--metrics-warmup-seconds N]
+ * [--appendfsync always|everysec|no] [--metrics on|off] [--metrics-warmup-seconds N]
  *
  * <p>A single-node process with no sharding or membership awareness. Run several of these on
  * different ports and data directories to get a cluster for the client to route across.
@@ -27,7 +27,7 @@ public class Main {
 
   private static final String USAGE =
       "Usage: Main <dataDir> <port> [snapshotIntervalMs] "
-          + "[--appendfsync always|everysec] [--metrics on|off] [--metrics-warmup-seconds N]";
+          + "[--appendfsync always|everysec|no] [--metrics on|off] [--metrics-warmup-seconds N]";
   private static final long METRICS_REPORT_SECONDS = 10;
 
   public static void main(String[] args) throws Exception {

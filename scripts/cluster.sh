@@ -12,7 +12,7 @@
 #
 # Node N listens on port 9000+N, keeps its files in /tmp/kv-cluster/nodeN
 # (override with KV_CLUSTER_DIR) and is known to clients as id "nN".
-# KV_APPENDFSYNC (always|everysec) sets when writes are flushed to disk.
+# KV_APPENDFSYNC (always|everysec|no) sets when writes are flushed to disk.
 #
 # Build the server launcher first:  ./gradlew :server:installDist
 
