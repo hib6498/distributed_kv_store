@@ -1,6 +1,8 @@
 package com.distkv.persistence;
 
 import com.distkv.common.Op;
+import com.distkv.common.metrics.Metrics;
+import com.distkv.common.metrics.Stage;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.io.UncheckedIOException;
@@ -34,9 +36,15 @@ public class FileAofLog implements PersistenceLog {
   private final Path path;
   private final AtomicLong seqCounter = new AtomicLong(0);
   private final Object lock = new Object();
+  private final Metrics metrics;
   private RandomAccessFile raf;
 
   public FileAofLog(Path path) throws IOException {
+    this(path, Metrics.disabled());
+  }
+
+  public FileAofLog(Path path, Metrics metrics) throws IOException {
+    this.metrics = metrics;
     this.path = path;
     if (!Files.exists(path)) {
       Files.createFile(path);
@@ -74,9 +82,15 @@ public class FileAofLog implements PersistenceLog {
     synchronized (lock) {
       try {
         long seq = seqCounter.incrementAndGet();
+        long start = metrics.now();
         byte[] frame = AofRecordCodec.encodeFrame(seq, op);
+        long encoded = metrics.now();
+        metrics.recordBetween(Stage.ENCODE, start, encoded);
         raf.write(frame);
+        long written = metrics.now();
+        metrics.recordBetween(Stage.FILE_WRITE, encoded, written);
         raf.getFD().sync(); // durability boundary — must happen before this returns
+        metrics.record(Stage.COMMIT_WAIT, written);
         return seq;
       } catch (IOException e) {
         throw new UncheckedIOException(e);// durability boundary — must happen before this returns

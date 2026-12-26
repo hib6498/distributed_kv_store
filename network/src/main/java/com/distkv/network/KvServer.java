@@ -1,5 +1,6 @@
 package com.distkv.network;
 
+import com.distkv.common.metrics.Metrics;
 import com.distkv.persistence.PersistentKeyValueStore;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
@@ -30,6 +31,7 @@ public class KvServer {
   private final PersistentKeyValueStore store;
   private final int requestedPort;
   private final int handlerThreads;
+  private final Metrics metrics;
   private EventLoopGroup bossGroup;
   private EventLoopGroup workerGroup;
   private EventExecutorGroup handlerGroup;
@@ -41,6 +43,16 @@ public class KvServer {
   }
 
   public KvServer(PersistentKeyValueStore store, int port, int handlerThreads) {
+    this(store, port, handlerThreads, Metrics.disabled());
+  }
+
+  public KvServer(PersistentKeyValueStore store, int port, Metrics metrics) {
+    this(store, port, DEFAULT_HANDLER_THREADS, metrics);
+  }
+
+  public KvServer(
+      PersistentKeyValueStore store, int port, int handlerThreads, Metrics metrics) {
+    this.metrics = metrics;
     this.store = store;
     this.requestedPort = port;
     this.handlerThreads = handlerThreads;
@@ -67,9 +79,9 @@ public class KvServer {
               protected void initChannel(SocketChannel ch) {
                 ch.pipeline()
                     .addLast(new LengthFieldBasedFrameDecoder(MAX_FRAME_LENGTH, 0, 4, 0, 4));
-                ch.pipeline().addLast(new CommandDecoder());
-                ch.pipeline().addLast(new ResponseEncoder());
-                ch.pipeline().addLast(handlerGroup, new CommandHandler(store));
+                ch.pipeline().addLast(new CommandDecoder(metrics));
+                ch.pipeline().addLast(new ResponseEncoder(metrics));
+                ch.pipeline().addLast(handlerGroup, new CommandHandler(store, metrics));
               }
             });
     serverChannel = bootstrap.bind(requestedPort).sync().channel();

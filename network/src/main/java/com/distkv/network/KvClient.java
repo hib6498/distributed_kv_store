@@ -42,6 +42,7 @@ public class KvClient implements AutoCloseable {
   private final String address;
   private final long requestTimeoutMs;
   private final EventLoopGroup group;
+  private final boolean ownsGroup;
   private final Channel channel;
   private final AtomicReference<CompletableFuture<Response>> pending = new AtomicReference<>();
 
@@ -51,9 +52,25 @@ public class KvClient implements AutoCloseable {
 
   public KvClient(String host, int port, long requestTimeoutMs)
       throws IOException, InterruptedException {
+    this(host, port, requestTimeoutMs, new NioEventLoopGroup(1), true);
+  }
+
+  /**
+   * Runs the connection on {@code group}, which the caller shuts down. Lets many connections share
+   * a few I/O threads.
+   */
+  public KvClient(String host, int port, long requestTimeoutMs, EventLoopGroup group)
+      throws IOException, InterruptedException {
+    this(host, port, requestTimeoutMs, group, false);
+  }
+
+  private KvClient(
+      String host, int port, long requestTimeoutMs, EventLoopGroup group, boolean ownsGroup)
+      throws IOException, InterruptedException {
     this.address = host + ":" + port;
     this.requestTimeoutMs = requestTimeoutMs;
-    this.group = new NioEventLoopGroup(1); // one I/O thread is plenty for one connection
+    this.group = group;
+    this.ownsGroup = ownsGroup;
 
     Bootstrap bootstrap = new Bootstrap();
     bootstrap
@@ -75,10 +92,10 @@ public class KvClient implements AutoCloseable {
     try {
       this.channel = bootstrap.connect(host, port).sync().channel();
     } catch (InterruptedException e) {
-      group.shutdownGracefully(0, 1, TimeUnit.SECONDS);
+      releaseGroup();
       throw e;
     } catch (Exception e) {
-      group.shutdownGracefully(0, 1, TimeUnit.SECONDS);
+      releaseGroup();
       throw new IOException("Could not connect to " + address + ": " + e.getMessage(), e);
     }
   }
@@ -138,7 +155,13 @@ public class KvClient implements AutoCloseable {
   @Override
   public void close() {
     channel.close();
-    group.shutdownGracefully(0, 2, TimeUnit.SECONDS);
+    releaseGroup();
+  }
+
+  private void releaseGroup() {
+    if (ownsGroup) {
+      group.shutdownGracefully(0, 2, TimeUnit.SECONDS);
+    }
   }
 
   private final class ReplyHandler extends SimpleChannelInboundHandler<Response> {

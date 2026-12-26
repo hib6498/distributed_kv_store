@@ -16,6 +16,7 @@ repositories {
 
 
 dependencies {
+    implementation(project(":common"))
     implementation(project(":core"))
     implementation(project(":persistence"))
     implementation(project(":network"))

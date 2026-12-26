@@ -2,6 +2,8 @@ package com.distkv.persistence;
 
 import com.distkv.common.Entry;
 import com.distkv.common.Op;
+import com.distkv.common.metrics.Metrics;
+import com.distkv.common.metrics.Stage;
 import com.distkv.core.KeyValueStore;
 import java.util.Map;
 import java.util.Optional;
@@ -41,6 +43,7 @@ public class PersistentKeyValueStore {
   private final SnapshotStore snapshots;
   private final ReentrantLock writeLock = new ReentrantLock();
   private final ScheduledExecutorService snapshotScheduler;
+  private final Metrics metrics;
 
   public PersistentKeyValueStore(KeyValueStore store, PersistenceLog aof, SnapshotStore snapshots) {
     this(store, aof, snapshots, 0);
@@ -55,6 +58,16 @@ public class PersistentKeyValueStore {
       PersistenceLog aof,
       SnapshotStore snapshots,
       long autoSnapshotIntervalMs) {
+    this(store, aof, snapshots, autoSnapshotIntervalMs, Metrics.disabled());
+  }
+
+  public PersistentKeyValueStore(
+      KeyValueStore store,
+      PersistenceLog aof,
+      SnapshotStore snapshots,
+      long autoSnapshotIntervalMs,
+      Metrics metrics) {
+    this.metrics = metrics;
     this.store = store;
     this.aof = aof;
     this.snapshots = snapshots;
@@ -99,20 +112,25 @@ public class PersistentKeyValueStore {
   public void set(String key, byte[] value, Long ttlMs) {
     Long expiresAt = ttlMs == null ? null : System.currentTimeMillis() + ttlMs;
     Op op = new Op.Set(key, value, expiresAt);
-    writeLock.lock();
+    lockForWrite();
     try {
       aof.append(op);
+      long start = metrics.now();
       store.applyOp(op);
+      metrics.record(Stage.MEMORY_UPDATE, start);
     } finally {
       writeLock.unlock();
     }
   }
 
   public boolean del(String key) {
-    writeLock.lock();
+    lockForWrite();
     try {
       aof.append(new Op.Del(key)); // logged unconditionally, see class javadoc
-      return store.del(key);
+      long start = metrics.now();
+      boolean existed = store.del(key);
+      metrics.record(Stage.MEMORY_UPDATE, start);
+      return existed;
     } finally {
       writeLock.unlock();
     }
@@ -120,10 +138,13 @@ public class PersistentKeyValueStore {
 
   public boolean expire(String key, long ttlMs) {
     long expiresAt = System.currentTimeMillis() + ttlMs;
-    writeLock.lock();
+    lockForWrite();
     try {
       aof.append(new Op.Expire(key, expiresAt)); // logged unconditionally, see class javadoc
-      return store.expire(key, ttlMs);
+      long start = metrics.now();
+      boolean updated = store.expire(key, ttlMs);
+      metrics.record(Stage.MEMORY_UPDATE, start);
+      return updated;
     } finally {
       writeLock.unlock();
     }
@@ -139,14 +160,22 @@ public class PersistentKeyValueStore {
 
   public void triggerSnapshot() {
     writeLock.lock();
+    long start = metrics.now();
     try {
       long watermark = aof.currentSeq();
       Map<String, Entry> stateCopy = store.allEntries();
       snapshots.writeSnapshot(stateCopy, watermark);
       aof.truncateUpTo(watermark);
+      metrics.record(Stage.SNAPSHOT, start);
     } finally {
       writeLock.unlock();
     }
+  }
+
+  private void lockForWrite() {
+    long start = metrics.now();
+    writeLock.lock();
+    metrics.record(Stage.LOCK_WAIT, start);
   }
 
   public int size() {
