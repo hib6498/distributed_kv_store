@@ -40,6 +40,12 @@ public class CommandHandler extends SimpleChannelInboundHandler<TimedCommand> {
             .handle(
                 (response, error) ->
                     new Ready(error == null ? response : toError(error), metrics.now()));
+    // With nothing queued ahead there is no order to protect, so a finished reply skips the trip
+    // through the executor's queue, where it would wait behind other connections' requests.
+    if (replies.isDone() && ready.isDone()) {
+      send(ctx, timed, ready.join());
+      return;
+    }
     replies =
         replies
             .thenCompose(previous -> ready)

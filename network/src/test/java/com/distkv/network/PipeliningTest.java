@@ -2,8 +2,10 @@ package com.distkv.network;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.distkv.common.metrics.Metrics;
 import com.distkv.core.InMemoryKeyValueStore;
 import com.distkv.persistence.FileAofLog;
+import com.distkv.persistence.FsyncPolicy;
 import com.distkv.persistence.PersistentKeyValueStore;
 import com.distkv.persistence.SnapshotStore;
 import java.io.ByteArrayOutputStream;
@@ -20,11 +22,18 @@ class PipeliningTest {
 
   @Test
   void repliesArriveInRequestOrderWhenWritesAndReadsArePipelined() throws Exception {
+    // Replies are queued under some policies and sent at once under others.
+    for (FsyncPolicy policy : FsyncPolicy.values()) {
+      pipeline(policy);
+    }
+  }
+
+  private void pipeline(FsyncPolicy policy) throws Exception {
     PersistentKeyValueStore store =
         new PersistentKeyValueStore(
             new InMemoryKeyValueStore(),
-            new FileAofLog(tmp.resolve("aof.log")),
-            new SnapshotStore(tmp.resolve("snapshot.dat")));
+            new FileAofLog(tmp.resolve(policy + ".log"), policy, Metrics.disabled()),
+            new SnapshotStore(tmp.resolve(policy + ".dat")));
     KvServer server = new KvServer(store, 0);
     server.start();
     try (Socket socket = new Socket("localhost", server.port())) {
