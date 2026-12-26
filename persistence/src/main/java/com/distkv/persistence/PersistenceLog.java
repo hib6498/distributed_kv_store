@@ -1,17 +1,28 @@
 package com.distkv.persistence;
 
 import com.distkv.common.Op;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
 
 public interface PersistenceLog {
 
   /**
-   * Appends and fsyncs an operation before returning. This call completing is the durability
-   * boundary — callers must not ack a client write until after this returns.
+   * Writes an operation to the operating system. The record survives a crash of this process but is
+   * not necessarily on disk yet: callers must not ack a client write until the future from {@link
+   * #commit} for the returned sequence number has completed.
    *
    * @return the sequence number assigned to this record
    */
   long append(Op op);
+
+  /**
+   * @return a future that completes once every record up to {@code seq} is durable, or fails if
+   *     the log can no longer guarantee that
+   */
+  CompletableFuture<Void> commit(long seq);
+
+  /** Throws if an earlier write or flush failed, after which the log accepts nothing more. */
+  void checkHealthy();
 
   /**
    * Replays every currently-valid record in the log, in order, passing each one's sequence number

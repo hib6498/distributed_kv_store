@@ -69,6 +69,8 @@ public class SnapshotStore {
           snapshotPath,
           StandardCopyOption.REPLACE_EXISTING,
           StandardCopyOption.ATOMIC_MOVE);
+      // The log is truncated after this returns, so the rename must not be undone by a power cut.
+      DirectorySync.syncParentOf(snapshotPath);
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }

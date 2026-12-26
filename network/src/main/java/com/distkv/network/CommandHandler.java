@@ -6,12 +6,22 @@ import com.distkv.persistence.PersistentKeyValueStore;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.SimpleChannelInboundHandler;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 
+/**
+ * Executes one connection's commands as they arrive and replies in the same order. A write's reply
+ * waits for its commit without blocking a thread, so one connection per instance.
+ */
 public class CommandHandler extends SimpleChannelInboundHandler<TimedCommand> {
 
   private final PersistentKeyValueStore store;
 
   private final Metrics metrics;
+
+  // Completes when every reply queued so far has been handed to the channel. Touched only on this
+  // handler's executor.
+  private CompletableFuture<Void> replies = CompletableFuture.completedFuture(null);
 
   public CommandHandler(PersistentKeyValueStore store) {
     this(store, Metrics.disabled());
@@ -25,15 +35,30 @@ public class CommandHandler extends SimpleChannelInboundHandler<TimedCommand> {
   @Override
   protected void channelRead0(ChannelHandlerContext ctx, TimedCommand timed) {
     metrics.record(Stage.HANDLER_QUEUE, timed.decodedNanos());
-    Response response = handle(timed.command());
-    if (response instanceof Response.Error) {
+    CompletableFuture<Ready> ready =
+        execute(timed.command())
+            .handle(
+                (response, error) ->
+                    new Ready(error == null ? response : toError(error), metrics.now()));
+    replies =
+        replies
+            .thenCompose(previous -> ready)
+            .thenAcceptAsync(r -> send(ctx, timed, r), ctx.executor());
+  }
+
+  /** A response that can be sent, and when it became so. */
+  private record Ready(Response response, long readyNanos) {}
+
+  private void send(ChannelHandlerContext ctx, TimedCommand timed, Ready ready) {
+    metrics.record(Stage.REPLY_WAIT, ready.readyNanos());
+    if (ready.response() instanceof Response.Error) {
       metrics.error();
     }
     long writeStart = metrics.now();
     // Timed on completion because the write is handed to the connection's I/O thread. The promise
     // comes from the channel so that the listener runs on that thread: a promise from ctx would
     // queue the listener behind this handler's pending requests and count that wait as write time.
-    ctx.writeAndFlush(response, ctx.channel().newPromise())
+    ctx.writeAndFlush(ready.response(), ctx.channel().newPromise())
         .addListener(
             f -> {
               if (f.isSuccess()) {
@@ -47,42 +72,55 @@ public class CommandHandler extends SimpleChannelInboundHandler<TimedCommand> {
             });
   }
 
-  private Response handle(Command cmd) {
+  private CompletableFuture<Response> execute(Command cmd) {
     try {
-      switch (cmd) {
-        case Command.Get get -> {
-          Optional<byte[]> value = store.get(get.key());
-          return value.<Response>map(Response.Value::new).orElseGet(Response.NotFound::new);
-        }
-        case Command.Set set -> {
-          store.set(set.key(), set.value(), set.ttlMs());
-          return new Response.Ok();
-        }
-        case Command.Del del -> {
-          return new Response.Bool(store.del(del.key()));
-        }
-        case Command.Expire expire -> {
-          return new Response.Bool(store.expire(expire.key(), expire.ttlMs()));
-        }
-        case Command.Ttl ttl -> {
-          Optional<Long> remaining = store.ttl(ttl.key());
-          return remaining.<Response>map(Response.TtlValue::new).orElseGet(Response.NotFound::new);
-        }
-        default -> {
-          return new Response.Error("Unhandled command: " + cmd.getClass());
-        }
-      }
+      return switch (cmd) {
+        case Command.Set set ->
+            store
+                .setAsync(set.key(), set.value(), set.ttlMs())
+                .thenApply(v -> new Response.Ok());
+        case Command.Del del -> store.delAsync(del.key()).thenApply(Response.Bool::new);
+        case Command.Expire expire ->
+            store.expireAsync(expire.key(), expire.ttlMs()).thenApply(Response.Bool::new);
+        default -> CompletableFuture.completedFuture(read(cmd));
+      };
     } catch (Exception e) {
-      return new Response.Error(
-          e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
+      return CompletableFuture.completedFuture(toError(e));
+    }
+  }
+
+  private static Response toError(Throwable error) {
+    Throwable cause =
+        error instanceof CompletionException && error.getCause() != null ? error.getCause() : error;
+    return new Response.Error(
+        cause.getMessage() == null ? cause.getClass().getSimpleName() : cause.getMessage());
+  }
+
+  private Response read(Command cmd) {
+    switch (cmd) {
+      case Command.Get get -> {
+        Optional<byte[]> value = store.get(get.key());
+        return value.<Response>map(Response.Value::new).orElseGet(Response.NotFound::new);
+      }
+      case Command.Ttl ttl -> {
+        Optional<Long> remaining = store.ttl(ttl.key());
+        return remaining.<Response>map(Response.TtlValue::new).orElseGet(Response.NotFound::new);
+      }
+      default -> {
+        return new Response.Error("Unhandled command: " + cmd.getClass());
+      }
     }
   }
 
   @Override
   public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
-    ctx.writeAndFlush(
-        new Response.Error(
-            cause.getMessage() == null ? cause.getClass().getSimpleName() : cause.getMessage()));
-    ctx.close();
+    // Queued behind earlier replies so that the error is not taken for the answer to one of them.
+    replies =
+        replies.thenAcceptAsync(
+            v -> {
+              ctx.writeAndFlush(toError(cause));
+              ctx.close();
+            },
+            ctx.executor());
   }
 }

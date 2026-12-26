@@ -7,6 +7,8 @@ import com.distkv.common.metrics.Stage;
 import com.distkv.core.KeyValueStore;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -15,13 +17,13 @@ import java.util.concurrent.locks.ReentrantLock;
 /**
  * Wires a KeyValueStore together with an AOF and periodic snapshots.
  *
- * <p>DURABILITY CONTRACT: every mutating call appends to the AOF (which fsyncs before returning)
- * BEFORE applying the change to the in-memory store, and BEFORE this method returns to the caller.
- * If the process dies at any point before a call returns, the client was never acked for that
- * specific call, so losing it is fine. If the process dies AFTER a call returns, the op is
- * guaranteed already durable in the AOF and will be replayed on recovery. There is no ordering in
- * this class where the store is mutated without the op having been logged first — that would let a
- * write survive in memory but vanish on restart, silently diverging from what was acknowledged.
+ * <p>DURABILITY CONTRACT: every mutating call appends to the AOF and then applies the change to the
+ * in-memory store, in that order, under one lock. The call is acknowledged (its future completes,
+ * or the blocking form returns) only once the AOF reports the record durable. The store is never
+ * mutated without the op having been logged first.
+ *
+ * <p>VISIBILITY: a change can be read by others shortly before it is durable. Only its writer is
+ * guaranteed to hear about it afterwards.
  *
  * <p>Note this applies uniformly to set/del/expire, including cases like deleting a key that
  * doesn't exist: the Del is still logged unconditionally before checking whether it actually did
@@ -30,11 +32,9 @@ import java.util.concurrent.locks.ReentrantLock;
  * is harmless, and it keeps the append-before-apply ordering uniform across every mutating method
  * instead of being an exception for del/expire.
  *
- * <p>CONCURRENCY: a single write lock serializes all mutations and snapshotting. This is a
- * deliberate simplification — real throughput will suffer under concurrent writers — in exchange
- * for an exact (not fuzzy) snapshot watermark and eliminating a whole class of interleaving bugs
- * for very little code. Worth revisiting with per-key locking if profiling shows this is an actual
- * bottleneck later.
+ * <p>CONCURRENCY: a single write lock serializes appends, memory updates and snapshotting, which
+ * gives an exact snapshot watermark. Waiting for durability happens outside the lock, so that many
+ * writes can share one fsync.
  */
 public class PersistentKeyValueStore {
 
@@ -110,43 +110,74 @@ public class PersistentKeyValueStore {
   }
 
   public void set(String key, byte[] value, Long ttlMs) {
+    await(setAsync(key, value, ttlMs));
+  }
+
+  public boolean del(String key) {
+    return await(delAsync(key));
+  }
+
+  public boolean expire(String key, long ttlMs) {
+    return await(expireAsync(key, ttlMs));
+  }
+
+  public CompletableFuture<Void> setAsync(String key, byte[] value, Long ttlMs) {
     Long expiresAt = ttlMs == null ? null : System.currentTimeMillis() + ttlMs;
     Op op = new Op.Set(key, value, expiresAt);
     lockForWrite();
     try {
-      aof.append(op);
+      long seq = aof.append(op);
       long start = metrics.now();
       store.applyOp(op);
       metrics.record(Stage.MEMORY_UPDATE, start);
+      return commit(seq);
     } finally {
       writeLock.unlock();
     }
   }
 
-  public boolean del(String key) {
+  public CompletableFuture<Boolean> delAsync(String key) {
     lockForWrite();
     try {
-      aof.append(new Op.Del(key)); // logged unconditionally, see class javadoc
+      long seq = aof.append(new Op.Del(key)); // logged unconditionally, see class javadoc
       long start = metrics.now();
       boolean existed = store.del(key);
       metrics.record(Stage.MEMORY_UPDATE, start);
-      return existed;
+      return commit(seq).thenApply(v -> existed);
     } finally {
       writeLock.unlock();
     }
   }
 
-  public boolean expire(String key, long ttlMs) {
+  public CompletableFuture<Boolean> expireAsync(String key, long ttlMs) {
     long expiresAt = System.currentTimeMillis() + ttlMs;
     lockForWrite();
     try {
-      aof.append(new Op.Expire(key, expiresAt)); // logged unconditionally, see class javadoc
+      long seq = aof.append(new Op.Expire(key, expiresAt)); // logged unconditionally
       long start = metrics.now();
       boolean updated = store.expire(key, ttlMs);
       metrics.record(Stage.MEMORY_UPDATE, start);
-      return updated;
+      return commit(seq).thenApply(v -> updated);
     } finally {
       writeLock.unlock();
+    }
+  }
+
+  private CompletableFuture<Void> commit(long seq) {
+    long start = metrics.now();
+    CompletableFuture<Void> committed = aof.commit(seq);
+    committed.thenRun(() -> metrics.record(Stage.COMMIT_WAIT, start));
+    return committed;
+  }
+
+  private static <T> T await(CompletableFuture<T> future) {
+    try {
+      return future.join();
+    } catch (CompletionException e) {
+      if (e.getCause() instanceof RuntimeException cause) {
+        throw cause;
+      }
+      throw e;
     }
   }
 
@@ -162,6 +193,8 @@ public class PersistentKeyValueStore {
     writeLock.lock();
     long start = metrics.now();
     try {
+      // A snapshot taken after a failed flush would persist writes that were reported as failed.
+      aof.checkHealthy();
       long watermark = aof.currentSeq();
       Map<String, Entry> stateCopy = store.allEntries();
       snapshots.writeSnapshot(stateCopy, watermark);

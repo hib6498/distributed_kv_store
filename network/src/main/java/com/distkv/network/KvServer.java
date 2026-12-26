@@ -18,10 +18,9 @@ import java.util.concurrent.TimeUnit;
 /**
  * Netty server for one node.
  *
- * <p>Phase 4 fix: the CommandHandler used to run on Netty's I/O threads. Every write calls fsync,
- * so a slow disk would stall socket reads for every other connection sharing that thread. Handlers
- * now run on a separate executor group. Netty pins each connection to one executor of that group,
- * so replies on a connection still go out in the order the requests came in.
+ * <p>Command handlers run on their own executor group rather than on Netty's I/O threads, so that
+ * waiting for the store's write lock, which a snapshot can hold for a long time, does not stall
+ * socket reads. Netty pins each connection to one executor of that group.
  */
 public class KvServer {
 

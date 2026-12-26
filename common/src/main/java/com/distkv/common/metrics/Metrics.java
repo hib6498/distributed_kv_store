@@ -69,6 +69,13 @@ public final class Metrics {
     }
   }
 
+  /** Records a sample of a stage that holds counts. */
+  public void recordCount(Stage stage, long count) {
+    if (enabled && !warmingUp(System.nanoTime())) {
+      recorders.get(stage).recordValue(count);
+    }
+  }
+
   public void error() {
     if (enabled) {
       errors.increment();
@@ -115,22 +122,23 @@ public final class Metrics {
     StringBuilder out = new StringBuilder();
     out.append(
         String.format(
-            "--- stage latency, %s (microseconds), errors=%d ---%n", title, errors.sum()));
+            "--- stage latency, %s (microseconds unless a count), errors=%d ---%n", title, errors.sum()));
     out.append(
         String.format(
             "%-22s %10s %10s %10s %10s %10s%n", "stage", "count", "mean", "p50", "p99", "max"));
     histograms.forEach(
         (stage, h) -> {
           if (h.getTotalCount() > 0) {
+            double unit = stage.timed() ? 1_000.0 : 1.0; // nanoseconds to microseconds
             out.append(
                 String.format(
                     "%-22s %10d %10.1f %10.1f %10.1f %10.1f%n",
                     stage.label(),
                     h.getTotalCount(),
-                    h.getMean() / 1_000,
-                    h.getValueAtPercentile(50) / 1_000.0,
-                    h.getValueAtPercentile(99) / 1_000.0,
-                    h.getMaxValue() / 1_000.0));
+                    h.getMean() / unit,
+                    h.getValueAtPercentile(50) / unit,
+                    h.getValueAtPercentile(99) / unit,
+                    h.getMaxValue() / unit));
           }
         });
     return out.toString();
