@@ -19,11 +19,11 @@ import java.util.concurrent.locks.ReentrantLock;
  *
  * <p>DURABILITY CONTRACT: every mutating call appends to the AOF and then applies the change to the
  * in-memory store, in that order, under one lock. The call is acknowledged (its future completes,
- * or the blocking form returns) only once the AOF reports the record durable. The store is never
- * mutated without the op having been logged first.
+ * or the blocking form returns) only once the AOF's commit for the record completes; how durable
+ * that makes it depends on the log's {@link FsyncPolicy}. The store is never mutated without the op
+ * having been logged first.
  *
- * <p>VISIBILITY: a change can be read by others shortly before it is durable. Only its writer is
- * guaranteed to hear about it afterwards.
+ * <p>VISIBILITY: a change can be read by others shortly before its writer is acknowledged.
  *
  * <p>Note this applies uniformly to set/del/expire, including cases like deleting a key that
  * doesn't exist: the Del is still logged unconditionally before checking whether it actually did

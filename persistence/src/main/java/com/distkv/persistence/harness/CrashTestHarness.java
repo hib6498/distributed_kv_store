@@ -1,7 +1,9 @@
 package com.distkv.persistence.harness;
 
 import com.distkv.core.InMemoryKeyValueStore;
+import com.distkv.common.metrics.Metrics;
 import com.distkv.core.KeyValueStore;
+import com.distkv.persistence.FsyncPolicy;
 import com.distkv.persistence.FileAofLog;
 import com.distkv.persistence.PersistentKeyValueStore;
 import com.distkv.persistence.SnapshotStore;
@@ -19,6 +21,9 @@ import java.nio.file.Path;
  * SAME dataDir. The RECOVERED line on the second run should report a count >= the highest "WROTE
  * key-N" line printed before the kill, with no gaps — i.e. every key that was printed as WROTE
  * before the kill must be present after recovery.
+ *
+ * <p>The KV_APPENDFSYNC environment variable selects the flush policy (default: always). Both
+ * policies must pass, since killing a process does not discard what the operating system holds.
  */
 public class CrashTestHarness {
 
@@ -32,7 +37,10 @@ public class CrashTestHarness {
     int maxWrites = args.length > 1 ? Integer.parseInt(args[1]) : 100_000;
 
     KeyValueStore store = new InMemoryKeyValueStore();
-    FileAofLog aof = new FileAofLog(dataDir.resolve("aof.log"));
+    FileAofLog aof = new FileAofLog(
+            dataDir.resolve("aof.log"),
+            FsyncPolicy.parse(System.getenv().getOrDefault("KV_APPENDFSYNC", "always")),
+            Metrics.disabled());
     SnapshotStore snapshots = new SnapshotStore(dataDir.resolve("snapshot.dat"));
 
     // Snapshot every 2s so a real snapshot+truncate cycle gets exercised

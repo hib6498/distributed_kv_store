@@ -9,7 +9,9 @@ The repository includes a client library, an interactive command-line client, a 
 - **Consistent hashing:** Routes each key to a node using an MD5-based hash ring with 150 virtual nodes per physical node.
 - **TCP client-server communication:** Uses Netty for framed request/response communication.
 - **Key operations:** Supports `SET`, `GET`, `DELETE`, TTL-aware writes, expiry updates, and TTL queries.
-- **Persistence:** Appends mutations to an append-only file (AOF) and fsyncs writes before acknowledging them.
+- **Persistence:** Appends mutations to an append-only file (AOF). The `--appendfsync` server option chooses when it is flushed to disk:
+  - `always` (default): a write is acknowledged only after an fsync covers it. Concurrent writes share fsyncs.
+  - `everysec`: a write is acknowledged once the operating system has it, and the log is fsynced every second. A power or OS failure can lose about the last second of writes, or more on a slow disk.
 - **Snapshots and recovery:** Periodically writes snapshots, truncates log entries covered by a snapshot, and restores state from a snapshot plus subsequent AOF records at startup.
 - **Crash recovery safeguards:** Handles incomplete trailing AOF records during replay.
 - **Concurrent request handling:** Executes request handlers on a separate Netty executor group so disk operations do not block Netty I/O event-loop threads.
@@ -62,7 +64,7 @@ The repository includes a client library, an interactive command-line client, a 
 2. The client hashes the key and finds the next node position on the consistent hash ring, wrapping around when necessary.
 3. The client sends the request to that node over TCP.
 4. The node decodes the request and executes it against its persistent key-value store.
-5. For mutations, the operation is appended to the AOF and fsynced before the in-memory store is changed and the operation returns.
+5. For mutations, the operation is appended to the AOF, applied to the in-memory store, and acknowledged according to the `--appendfsync` policy.
 6. The node sends a response to the client.
 
 ### Persistence and recovery

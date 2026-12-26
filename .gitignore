@@ -5,6 +5,7 @@ build/
 !**/src/test/**/build/
 .kotlin
 bench-data
+bench-results
 
 ### IntelliJ IDEA ###
 .idea/modules.xml

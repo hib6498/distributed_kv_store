@@ -8,7 +8,7 @@ public interface PersistenceLog {
 
   /**
    * Writes an operation to the operating system. The record survives a crash of this process but is
-   * not necessarily on disk yet: callers must not ack a client write until the future from {@link
+   * not necessarily on disk: callers must not ack a client write until the future from {@link
    * #commit} for the returned sequence number has completed.
    *
    * @return the sequence number assigned to this record
@@ -16,8 +16,8 @@ public interface PersistenceLog {
   long append(Op op);
 
   /**
-   * @return a future that completes once every record up to {@code seq} is durable, or fails if
-   *     the log can no longer guarantee that
+   * @return a future that completes once the record at {@code seq} may be acknowledged under the
+   *     log's flush policy, or fails if the log can no longer accept writes
    */
   CompletableFuture<Void> commit(long seq);
 

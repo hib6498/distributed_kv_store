@@ -6,7 +6,7 @@
 # Run:          bash scripts/bench.sh
 #
 # Settings (environment variables): CONNECTIONS, RUNS, WARMUP, DURATION, VALUE_SIZE, PORT,
-# METRICS (on|off), DATA_DIR. Keep DATA_DIR on a real disk: on a RAM-backed filesystem fsync costs
+# METRICS (on|off), APPENDFSYNC (always|everysec), DATA_DIR. Keep DATA_DIR on a real disk: on a RAM-backed filesystem fsync costs
 # almost nothing and the results are meaningless.
 
 set -euo pipefail
@@ -21,8 +21,9 @@ DURATION="${DURATION:-30}"
 VALUE_SIZE="${VALUE_SIZE:-100}"
 PORT="${PORT:-9100}"
 METRICS="${METRICS:-on}"
+APPENDFSYNC="${APPENDFSYNC:-always}"
 DATA_DIR="${DATA_DIR:-$ROOT/bench-data}"
-OUT="$ROOT/bench-results/$(date +%Y%m%d-%H%M%S)"
+OUT="$ROOT/bench-results/$(date +%Y%m%d-%H%M%S)-$APPENDFSYNC"
 
 [[ -x "$SERVER" && -x "$BENCH" ]] || {
     echo "Build first: ./gradlew :server:installDist :bench:installDist" >&2
@@ -44,14 +45,14 @@ mkdir -p "$OUT" "$DATA_DIR"
     uname -a
     java -version 2>&1
     df -PT "$DATA_DIR" 2>/dev/null || df -P "$DATA_DIR"
-    echo "warmup=$WARMUP duration=$DURATION value_size=$VALUE_SIZE metrics=$METRICS"
+    echo "warmup=$WARMUP duration=$DURATION value_size=$VALUE_SIZE metrics=$METRICS appendfsync=$APPENDFSYNC"
 } > "$OUT/environment.txt"
 
 for connections in $CONNECTIONS; do
     for run in $(seq 1 "$RUNS"); do
         log="$OUT/server-c$connections-run$run.log"
         rm -rf "${DATA_DIR:?}/node"
-        "$SERVER" "$DATA_DIR/node" "$PORT" 0 \
+        "$SERVER" "$DATA_DIR/node" "$PORT" 0 --appendfsync "$APPENDFSYNC" \
             --metrics "$METRICS" --metrics-warmup-seconds "$WARMUP" > "$log" 2>&1 &
         server_pid=$!
         for _ in $(seq 1 75); do

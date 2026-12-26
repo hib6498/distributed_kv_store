@@ -12,19 +12,24 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.NavigableMap;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 
 /**
- * File-backed append-only log with group commit: appends go straight to the operating system, and a
- * single flusher thread fsyncs them. Every commit that is waiting when a flush starts is satisfied
- * by that one flush, and writes arriving meanwhile form the next batch.
+ * File-backed append-only log: appends go straight to the operating system, and a single flusher
+ * thread fsyncs them as the {@link FsyncPolicy} dictates.
+ *
+ * <p>Under {@link FsyncPolicy#ALWAYS} this is group commit: every commit that is waiting when a
+ * flush starts is satisfied by that one flush, and writes arriving meanwhile form the next batch.
+ * Under {@link FsyncPolicy#EVERYSEC} commits complete at once and the flusher runs on a timer.
  *
  * <p>Crash scenarios handled:
  *
@@ -36,7 +41,8 @@ import java.util.function.BiConsumer;
  * path and atomically renamed over the real AOF only after it's fully written and fsynced. If we
  * crash before the rename, the original AOF is untouched and still fully valid.
  *
- * <p>3. Crash after a commit completes: the record is on disk.
+ * <p>3. Crash after a commit completes: under ALWAYS the record is on disk; under EVERYSEC it is at
+ * least with the operating system.
  *
  * <p>A failed write or fsync is permanent for this instance. After a failed fsync the operating
  * system may have dropped the unwritten data, so retrying could report success for data that was
@@ -44,6 +50,7 @@ import java.util.function.BiConsumer;
  */
 public class FileAofLog implements PersistenceLog {
 
+  private static final Duration EVERYSEC_INTERVAL = Duration.ofSeconds(1);
   private static final int INITIAL_BUFFER_BYTES = 4 * 1024;
   // Larger frames get a one-off buffer, so a single big value does not pin that much memory.
   private static final int MAX_RETAINED_BUFFER_BYTES = 1024 * 1024;
@@ -55,11 +62,13 @@ public class FileAofLog implements PersistenceLog {
   private final Object lock = new Object();
   private final Object syncLock = new Object();
   private final Object commitMonitor = new Object();
+  private final FsyncPolicy policy;
+  private final long flushIntervalNanos;
   private final Syncer syncer;
   private final Thread flusher;
   private final NavigableMap<Long, CompletableFuture<Void>> pending = new TreeMap<>();
   private volatile long writtenSeq;
-  private long durableSeq; // guarded by commitMonitor
+  private volatile long durableSeq; // written under commitMonitor
   private volatile IOException failure;
   private boolean closed; // guarded by commitMonitor
 
@@ -77,12 +86,24 @@ public class FileAofLog implements PersistenceLog {
   }
 
   public FileAofLog(Path path, Metrics metrics) throws IOException {
+    this(path, FsyncPolicy.ALWAYS, metrics);
+  }
+
+  public FileAofLog(Path path, FsyncPolicy policy, Metrics metrics) throws IOException {
     // Metadata such as the modification time is not needed to read the data back, so it is not
     // forced; the file length is.
-    this(path, metrics, channel -> channel.force(false));
+    this(path, policy, EVERYSEC_INTERVAL, metrics, channel -> channel.force(false));
   }
 
   FileAofLog(Path path, Metrics metrics, Syncer syncer) throws IOException {
+    this(path, FsyncPolicy.ALWAYS, EVERYSEC_INTERVAL, metrics, syncer);
+  }
+
+  FileAofLog(
+      Path path, FsyncPolicy policy, Duration flushInterval, Metrics metrics, Syncer syncer)
+      throws IOException {
+    this.policy = policy;
+    this.flushIntervalNanos = flushInterval.toNanos();
     this.syncer = syncer;
     this.metrics = metrics;
     this.path = path;
@@ -96,7 +117,10 @@ public class FileAofLog implements PersistenceLog {
     DirectorySync.syncParentOf(path);
     this.writtenSeq = seqCounter.get();
     this.durableSeq = writtenSeq;
-    this.flusher = new Thread(this::flushLoop, "aof-flusher");
+    this.flusher =
+        new Thread(
+            policy == FsyncPolicy.ALWAYS ? this::groupCommitLoop : this::timedFlushLoop,
+            "aof-flusher");
     this.flusher.setDaemon(true);
     this.flusher.start();
   }
@@ -168,6 +192,9 @@ public class FileAofLog implements PersistenceLog {
       if (failure != null || closed) {
         return CompletableFuture.failedFuture(unavailable());
       }
+      if (policy == FsyncPolicy.EVERYSEC) {
+        return CompletableFuture.completedFuture(null);
+      }
       CompletableFuture<Void> future =
           pending.computeIfAbsent(seq, k -> new CompletableFuture<>());
       commitMonitor.notifyAll();
@@ -187,7 +214,7 @@ public class FileAofLog implements PersistenceLog {
     return new UncheckedIOException("Append-only log unavailable: " + cause.getMessage(), cause);
   }
 
-  private void flushLoop() {
+  private void groupCommitLoop() {
     while (true) {
       synchronized (commitMonitor) {
         while (pending.isEmpty() && !closed && failure == null) {
@@ -205,10 +232,35 @@ public class FileAofLog implements PersistenceLog {
     }
   }
 
+  private void timedFlushLoop() {
+    long nextFlush = System.nanoTime() + flushIntervalNanos;
+    while (true) {
+      synchronized (commitMonitor) {
+        long remaining = nextFlush - System.nanoTime();
+        while (remaining > 0 && !closed && failure == null) {
+          try {
+            TimeUnit.NANOSECONDS.timedWait(commitMonitor, remaining);
+          } catch (InterruptedException e) {
+            // Nothing interrupts this thread on purpose; shutdown goes through close().
+          }
+          remaining = nextFlush - System.nanoTime();
+        }
+        if (failure != null || closed) {
+          return; // close() does the final flush
+        }
+      }
+      nextFlush = System.nanoTime() + flushIntervalNanos;
+      if (writtenSeq > durableSeq) {
+        flush();
+      }
+    }
+  }
+
   private void flush() {
     synchronized (syncLock) {
       long target = writtenSeq;
       long start = metrics.now();
+      long startedNanos = System.nanoTime(); // read even when metrics are off
       try {
         syncer.force(channel);
       } catch (IOException e) {
@@ -216,6 +268,12 @@ public class FileAofLog implements PersistenceLog {
         return;
       }
       metrics.record(Stage.FSYNC, start);
+      long tookNanos = System.nanoTime() - startedNanos;
+      if (policy == FsyncPolicy.EVERYSEC && tookNanos > flushIntervalNanos) {
+        // Acknowledged writes are exposed to power loss for longer than the policy promises.
+        System.err.println(
+            "Slow fsync: " + TimeUnit.NANOSECONDS.toMillis(tookNanos) + " ms; the disk is behind");
+      }
       completeUpTo(target);
     }
   }
@@ -240,6 +298,8 @@ public class FileAofLog implements PersistenceLog {
     synchronized (commitMonitor) {
       if (failure == null) {
         failure = cause;
+        // Under EVERYSEC no request may be waiting to report this.
+        System.err.println("Append-only log failed, rejecting further writes: " + cause);
       }
       abandoned = new ArrayList<>(pending.values());
       pending.clear();

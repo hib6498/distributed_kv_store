@@ -12,6 +12,7 @@
 #
 # Node N listens on port 9000+N, keeps its files in /tmp/kv-cluster/nodeN
 # (override with KV_CLUSTER_DIR) and is known to clients as id "nN".
+# KV_APPENDFSYNC (always|everysec) sets when writes are flushed to disk.
 #
 # Build the server launcher first:  ./gradlew :server:installDist
 
@@ -46,7 +47,8 @@ start_node() {
         return 1
     fi
     mkdir -p "$(datadir "$n")"
-    nohup "$BIN" "$(datadir "$n")" "$(port_of "$n")" > "$(logfile "$n")" 2>&1 &
+    nohup "$BIN" "$(datadir "$n")" "$(port_of "$n")" \
+        --appendfsync "${KV_APPENDFSYNC:-always}" > "$(logfile "$n")" 2>&1 &
     echo $! > "$(pidfile "$n")"
 
     local i
@@ -133,7 +135,7 @@ targets() {
     fi
 }
 
-usage() { sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,16p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
 
 cmd="${1:-help}"
 arg="${2:-}"
