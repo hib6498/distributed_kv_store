@@ -6,9 +6,12 @@ import com.distkv.common.metrics.Stage;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
@@ -33,11 +36,17 @@ import java.util.function.BiConsumer;
  */
 public class FileAofLog implements PersistenceLog {
 
+  private static final int INITIAL_BUFFER_BYTES = 4 * 1024;
+  // Larger frames get a one-off buffer, so a single big value does not pin that much memory.
+  private static final int MAX_RETAINED_BUFFER_BYTES = 1024 * 1024;
+
   private final Path path;
   private final AtomicLong seqCounter = new AtomicLong(0);
   private final Object lock = new Object();
   private final Metrics metrics;
-  private RandomAccessFile raf;
+  // Guarded by lock, as is the channel.
+  private ByteBuffer buffer = ByteBuffer.allocateDirect(INITIAL_BUFFER_BYTES);
+  private FileChannel channel;
 
   public FileAofLog(Path path) throws IOException {
     this(path, Metrics.disabled());
@@ -50,8 +59,15 @@ public class FileAofLog implements PersistenceLog {
       Files.createFile(path);
     }
     repairAndInit();
-    this.raf = new RandomAccessFile(path.toFile(), "rw");
-    this.raf.seek(this.raf.length());
+    this.channel = openForAppend();
+  }
+
+  /**
+   * Note that a FileChannel closes itself if the thread using it is interrupted, so threads that
+   * append must not be interrupted as a way of cancelling them.
+   */
+  private FileChannel openForAppend() throws IOException {
+    return FileChannel.open(path, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
   }
 
   private void repairAndInit() throws IOException {
@@ -83,17 +99,24 @@ public class FileAofLog implements PersistenceLog {
       try {
         long seq = seqCounter.incrementAndGet();
         long start = metrics.now();
-        byte[] frame = AofRecordCodec.encodeFrame(seq, op);
+        ByteBuffer frame = AofRecordCodec.encodeFrame(seq, op, buffer);
+        if (frame.capacity() <= MAX_RETAINED_BUFFER_BYTES) {
+          buffer = frame;
+        }
         long encoded = metrics.now();
         metrics.recordBetween(Stage.ENCODE, start, encoded);
-        raf.write(frame);
+        while (frame.hasRemaining()) {
+          channel.write(frame); // a single call may write only part of the frame
+        }
         long written = metrics.now();
         metrics.recordBetween(Stage.FILE_WRITE, encoded, written);
-        raf.getFD().sync(); // durability boundary — must happen before this returns
+        // Durability boundary: must happen before this returns. Metadata such as the modification
+        // time is not needed to read the data back, so it is not forced; the file length is.
+        channel.force(false);
         metrics.record(Stage.COMMIT_WAIT, written);
         return seq;
       } catch (IOException e) {
-        throw new UncheckedIOException(e);// durability boundary — must happen before this returns
+        throw new UncheckedIOException(e);
       }
     }
   }
@@ -141,10 +164,9 @@ public class FileAofLog implements PersistenceLog {
           out.getFD().sync();
         }
 
-        raf.close();
+        channel.close();
         Files.move(tmp, path, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-        raf = new RandomAccessFile(path.toFile(), "rw");
-        raf.seek(raf.length());
+        channel = openForAppend();
       } catch (IOException e) {
         throw new UncheckedIOException(e);
       }
@@ -160,7 +182,7 @@ public class FileAofLog implements PersistenceLog {
   public void close() {
     synchronized (lock) {
       try {
-        raf.close();
+        channel.close();
       } catch (IOException e) {
         throw new UncheckedIOException(e);
       }

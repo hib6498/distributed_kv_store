@@ -2,13 +2,12 @@ package com.distkv.persistence;
 
 import com.distkv.common.Op;
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.DataInput;
 import java.io.DataInputStream;
-import java.io.DataOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Optional;
 import java.util.zip.CRC32;
@@ -36,20 +35,69 @@ final class AofRecordCodec {
   private AofRecordCodec() {}
 
   static byte[] encodeFrame(long seq, Op op) {
-    byte[] payload = encodePayload(seq, op);
-    CRC32 crc = new CRC32();
-    crc.update(payload);
-    ByteArrayOutputStream frame = new ByteArrayOutputStream(payload.length + 8);
-    DataOutputStream out = new DataOutputStream(frame);
-    try {
-      out.writeInt(payload.length);
-      out.write(payload);
-      out.writeInt((int) crc.getValue());
-    } catch (IOException e) {
-      // Writing to an in-memory ByteArrayOutputStream cannot actually fail.
-      throw new UncheckedIOException(e);
+    ByteBuffer frame = encodeFrame(seq, op, ByteBuffer.allocate(0));
+    byte[] bytes = new byte[frame.remaining()];
+    frame.get(bytes);
+    return bytes;
+  }
+
+  /**
+   * Encodes one frame, writing into {@code reusable} when it is large enough so that steady-state
+   * appends allocate no frame buffer.
+   *
+   * @return the buffer holding the frame, ready to be read: {@code reusable}, or a larger direct
+   *     buffer if the frame did not fit
+   */
+  static ByteBuffer encodeFrame(long seq, Op op, ByteBuffer reusable) {
+    byte[] key;
+    byte[] value = null;
+    byte type;
+    long expiresAt = NO_TTL_SENTINEL;
+    switch (op) {
+      case Op.Set set -> {
+        type = TYPE_SET;
+        key = set.key().getBytes(StandardCharsets.UTF_8);
+        value = set.value();
+        if (set.expiresAtEpochMs() != null) {
+          expiresAt = set.expiresAtEpochMs();
+        }
+      }
+      case Op.Del del -> {
+        type = TYPE_DEL;
+        key = del.key().getBytes(StandardCharsets.UTF_8);
+      }
+      case Op.Expire expire -> {
+        type = TYPE_EXPIRE;
+        key = expire.key().getBytes(StandardCharsets.UTF_8);
+        expiresAt = expire.expiresAtEpochMs();
+      }
+      default -> throw new IllegalArgumentException("Unhandled Op type: " + op.getClass());
     }
-    return frame.toByteArray();
+
+    int payloadLength = Long.BYTES + Byte.BYTES + Integer.BYTES + key.length;
+    if (type == TYPE_SET) {
+      payloadLength += Integer.BYTES + value.length;
+    }
+    if (type != TYPE_DEL) {
+      payloadLength += Long.BYTES;
+    }
+
+    int frameLength = Integer.BYTES + payloadLength + Integer.BYTES;
+    ByteBuffer out =
+        frameLength <= reusable.capacity() ? reusable : ByteBuffer.allocateDirect(frameLength);
+    out.clear();
+    out.putInt(payloadLength).putLong(seq).put(type).putInt(key.length).put(key);
+    if (type == TYPE_SET) {
+      out.putInt(value.length).put(value);
+    }
+    if (type != TYPE_DEL) {
+      out.putLong(expiresAt);
+    }
+
+    CRC32 crc = new CRC32();
+    crc.update(out.duplicate().flip().position(Integer.BYTES));
+    out.putInt((int) crc.getValue());
+    return out.flip();
   }
 
   /**
@@ -78,35 +126,6 @@ final class AofRecordCodec {
     }
   }
 
-  private static byte[] encodePayload(long seq, Op op) {
-    ByteArrayOutputStream buf = new ByteArrayOutputStream();
-    DataOutputStream out = new DataOutputStream(buf);
-    try {
-      out.writeLong(seq);
-      switch (op) {
-        case Op.Set set -> {
-          out.writeByte(TYPE_SET);
-          writeBytes(out, set.key().getBytes(StandardCharsets.UTF_8));
-          writeBytes(out, set.value());
-          out.writeLong(set.expiresAtEpochMs() == null ? NO_TTL_SENTINEL : set.expiresAtEpochMs());
-        }
-        case Op.Del del -> {
-          out.writeByte(TYPE_DEL);
-          writeBytes(out, del.key().getBytes(StandardCharsets.UTF_8));
-        }
-        case Op.Expire expire -> {
-          out.writeByte(TYPE_EXPIRE);
-          writeBytes(out, expire.key().getBytes(StandardCharsets.UTF_8));
-          out.writeLong(expire.expiresAtEpochMs());
-        }
-        default -> throw new IllegalArgumentException("Unhandled Op type: " + op.getClass());
-      }
-    } catch (IOException e) {
-      throw new UncheckedIOException(e);
-    }
-    return buf.toByteArray();
-  }
-
   private static DecodedRecord decodePayload(byte[] payload) throws IOException {
     DataInputStream in = new DataInputStream(new ByteArrayInputStream(payload));
     long seq = in.readLong();
@@ -125,11 +144,6 @@ final class AofRecordCodec {
           default -> throw new IOException("Unknown op type byte: " + type);
         };
     return new DecodedRecord(seq, op);
-  }
-
-  private static void writeBytes(DataOutputStream out, byte[] b) throws IOException {
-    out.writeInt(b.length);
-    out.write(b);
   }
 
   private static byte[] readBytes(DataInput in) throws IOException {

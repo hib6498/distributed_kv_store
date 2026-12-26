@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import com.distkv.common.Op;
 import java.io.ByteArrayInputStream;
 import java.io.DataInputStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import org.junit.jupiter.api.Test;
@@ -95,5 +96,20 @@ class AofRecordCodecTest {
     var decoded =
         AofRecordCodec.readFrame(new DataInputStream(new ByteArrayInputStream(new byte[0])));
     assertTrue(decoded.isEmpty());
+  }
+
+  @Test
+  void reusedAndGrownBuffersHoldTheSameBytes() {
+    ByteBuffer reusable = ByteBuffer.allocateDirect(64);
+    Op large = new Op.Set("big", new byte[500], 5L);
+    Op small = new Op.Del("k1");
+
+    ByteBuffer grown = AofRecordCodec.encodeFrame(1, large, reusable);
+    assertNotSame(reusable, grown);
+    assertEquals(ByteBuffer.wrap(AofRecordCodec.encodeFrame(1, large)), grown);
+
+    ByteBuffer reused = AofRecordCodec.encodeFrame(2, small, grown);
+    assertSame(grown, reused);
+    assertEquals(ByteBuffer.wrap(AofRecordCodec.encodeFrame(2, small)), reused);
   }
 }
