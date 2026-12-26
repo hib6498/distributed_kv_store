@@ -58,8 +58,8 @@ class KvClientFailureTest {
       Thread acceptor =
           new Thread(
               () -> {
-                try {
-                  silent.accept();
+                // Held in a variable: an unreachable socket may be closed by garbage collection.
+                try (var accepted = silent.accept()) {
                   Thread.sleep(10_000);
                 } catch (Exception ignored) {
                   // test is over
