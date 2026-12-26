@@ -336,6 +336,17 @@ public class FileAofLog implements PersistenceLog {
     synchronized (lock) {
       checkHealthy();
       try {
+        // With nothing above the watermark there is nothing to keep, so the log need not be read.
+        // Emptying it in place is safe: a crash leaves the old log or an empty one, and the caller's
+        // snapshot already covers both.
+        if (watermarkSeq >= writtenSeq) {
+          synchronized (syncLock) {
+            channel.truncate(0);
+            channel.force(true);
+            completeUpTo(writtenSeq);
+          }
+          return;
+        }
         List<AofRecordCodec.DecodedRecord> keep = new ArrayList<>();
         try (RandomAccessFile in = new RandomAccessFile(path.toFile(), "r")) {
           while (true) {

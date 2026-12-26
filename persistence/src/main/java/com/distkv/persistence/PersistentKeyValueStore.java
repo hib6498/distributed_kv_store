@@ -217,7 +217,14 @@ public class PersistentKeyValueStore {
 
   public void shutdown() {
     if (snapshotScheduler != null) {
-      snapshotScheduler.shutdownNow();
+      // A running snapshot is left to finish: interrupting it would close the file channels it
+      // is using and mark the log as failed.
+      snapshotScheduler.shutdown();
+      try {
+        snapshotScheduler.awaitTermination(30, TimeUnit.SECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
     }
     aof.close();
     store.shutdown();

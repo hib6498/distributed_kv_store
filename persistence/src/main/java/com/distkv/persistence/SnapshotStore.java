@@ -1,6 +1,9 @@
 package com.distkv.persistence;
 
 import com.distkv.common.Entry;
+import java.io.BufferedOutputStream;
+import java.io.DataOutputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.io.UncheckedIOException;
@@ -22,6 +25,7 @@ import java.util.Map;
 public class SnapshotStore {
 
   private static final long NO_TTL_SENTINEL = Long.MIN_VALUE;
+  private static final int WRITE_BUFFER_BYTES = 64 * 1024;
 
   private final Path snapshotPath;
   private final Path tmpPath;
@@ -36,7 +40,7 @@ public class SnapshotStore {
     }
   }
 
-  private static void writeBytes(RandomAccessFile out, byte[] b) throws IOException {
+  private static void writeBytes(DataOutputStream out, byte[] b) throws IOException {
     out.writeInt(b.length);
     out.write(b);
   }
@@ -49,8 +53,10 @@ public class SnapshotStore {
   }
 
   public void writeSnapshot(Map<String, Entry> state, long watermarkSeq) {
-    try (RandomAccessFile out = new RandomAccessFile(tmpPath.toFile(), "rw")) {
-      out.setLength(0);
+    // Buffered, since each field written straight to the file would cost its own system calls.
+    try (FileOutputStream file = new FileOutputStream(tmpPath.toFile());
+        DataOutputStream out =
+            new DataOutputStream(new BufferedOutputStream(file, WRITE_BUFFER_BYTES))) {
       out.writeLong(watermarkSeq);
       out.writeInt(state.size());
       for (Map.Entry<String, Entry> e : state.entrySet()) {
@@ -59,7 +65,8 @@ public class SnapshotStore {
         Long expiresAt = e.getValue().expiresAtEpochMs();
         out.writeLong(expiresAt == null ? NO_TTL_SENTINEL : expiresAt);
       }
-      out.getFD().sync();
+      out.flush();
+      file.getFD().sync();
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
