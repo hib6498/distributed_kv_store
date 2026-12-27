@@ -58,6 +58,7 @@ The repository includes a client library, an interactive command-line client, a 
 | `server` | Server entry point that wires storage, persistence, and networking together. |
 | `client` | Cluster client, consistent hash ring, and key-to-node routing. |
 | `cli` | Interactive command-line interface for using and inspecting the cluster. |
+| `bench` | Load generator for measuring write throughput and latency. |
 
 ### Request flow
 
@@ -75,6 +76,37 @@ Each node has its own data directory. Mutations are recorded in an append-only l
 ### Scope and limitations
 
 This is a learning project demonstrating sharding, networked storage, and local durability. Consistent hashing determines where a key should be routed, but it does not replicate the key to other nodes. If a node is unavailable, keys assigned to that node are unavailable until it returns. Adding or removing nodes changes key ownership, but this project does not automatically migrate existing data to new owners. It does not implement consensus or automatic failover.
+
+## Performance
+
+Write throughput of a single node, in operations per second, with p99 latency in brackets. Each figure is the average of three runs.
+
+| Connections | Baseline (one fsync per write) | `always` (group commit) | `everysec` | `no` |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1,590 (1.2 ms) | 1,510 (1.2 ms) | 34,700 (0.09 ms) | 36,100 (0.08 ms) |
+| 16 | 1,920 (12 ms) | 12,400 (2.7 ms) | 97,200 (0.35 ms) | 98,600 (0.34 ms) |
+| 64 | 1,950 (99 ms) | 41,700 (3.6 ms) | 98,300 (1.5 ms) | 96,800 (1.5 ms) |
+| 256 | 1,930 (291 ms) | 65,300 (9.5 ms) | 117,000 (5.0 ms) | 114,900 (5.2 ms) |
+
+`SET` requests only, 100-byte values, 100,000 keys, snapshots off, each connection waiting for a reply before sending again. Measured on Linux with OpenJDK 21 and ext4 on an NVMe disk, with the load generator on the same machine. `always` and the baseline are durable before the reply; `everysec` and `no` are not (see [Features](#features)).
+
+### How it was improved
+
+- **Baseline:** every write fsynced while holding the store's lock. At 64 connections, fsync took about 457 µs of the roughly 508 µs spent per write.
+- **`FileChannel` and a reused encoding buffer:** no measurable change, since the disk flush dominated.
+- **Group commit:** one flusher thread fsyncs for all waiting writes, and replies no longer block handler threads. Throughput at 64 connections rose about 21 times with the same durability.
+- **`everysec` and `no`:** reply once the operating system has the write, without waiting for the disk.
+- **Sending ready replies directly:** removed the reply queueing delay, though most of that time moved to the handler queue. It gained about 5% at 256 connections (not included in the table).
+- **Shorter snapshot pause:** buffered snapshot writes, and the log is emptied without re-reading it. With a snapshot every 5 seconds, the average write stall fell from about 850 ms to 58 ms.
+
+### Running the benchmark
+
+```bash
+./gradlew :server:installDist :bench:installDist
+APPENDFSYNC=everysec bash scripts/bench.sh
+```
+
+Results, including per-stage latency tables, are written to `bench-results/`. Keep the data directory on a real disk, because fsync costs almost nothing on a RAM-backed filesystem. The server can also print the stage tables itself with `--metrics on`.
 
 ## Requirements
 
@@ -233,6 +265,7 @@ Run each additional server with a different port and data directory. To use the 
 
 ```text
 .
+├── bench/        # Load generator
 ├── cli/          # Interactive CLI
 ├── client/       # Cluster client and consistent hashing
 ├── common/       # Shared data types
